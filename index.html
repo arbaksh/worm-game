@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Worm: Burgers & Pills (Responsive)</title>
+
+  <!-- Safe to keep for Add-to-Home-Screen -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+
+  <style>
+    :root{ --bg:#0b0f14; --panel:#101826; --fg:#eaf2ff; --accent:#64ffda; --danger:#ff6b6b; --grid:#1b2940; }
+    *{box-sizing:border-box} html,body{height:100%}
+    body{
+      margin:0; display:flex; flex-direction:column; align-items:center; gap:12px;
+      background:var(--bg); color:var(--fg);
+      font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; padding:12px;
+    }
+    h1{margin:.2rem 0 .4rem 0; font-size:clamp(18px,4vw,28px); letter-spacing:.5px}
+    .hud{
+      display:flex; gap:16px; align-items:center; justify-content:center; flex-wrap:wrap;
+      background:var(--panel); border:1px solid #22314b; border-radius:12px; padding:8px 12px;
+      box-shadow:0 8px 24px rgba(0,0,0,.35); width:min(720px,95vw);
+    }
+    .stat{display:flex; align-items:center; gap:8px; padding:4px 8px; border-radius:8px; background:#0f1729}
+    .stat b{color:var(--accent)}
+    .buttons{display:flex; gap:8px; flex-wrap:wrap}
+    button{
+      background:#142037; color:var(--fg); border:1px solid #22314b; border-radius:10px;
+      padding:8px 12px; font-weight:700; cursor:pointer;
+    }
+    button:hover{filter:brightness(1.1)}
+    canvas{
+      background: conic-gradient(from 90deg at 1px 1px, var(--grid) 0 25%, transparent 0 50%) 0 0/24px 24px,
+                  var(--panel);
+      border:1px solid #22314b; border-radius:16px;
+      box-shadow:0 12px 36px rgba(0,0,0,.45), inset 0 8px 24px rgba(0,0,0,.25);
+      touch-action:none;
+      width: min(92vw, 92vh);   /* visually responsive */
+      height: min(92vw, 92vh);  /* but real game size is set by JS below */
+      max-width: 720px; max-height: 720px;
+    }
+    .over{
+      position:absolute; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column;
+      background:rgba(0,0,0,.35); border-radius:16px; gap:10px; text-align:center; padding:16px; backdrop-filter: blur(2px);
+    }
+    .over h2{margin:0; color:var(--danger)}
+    @media (pointer:coarse){ .buttons{display:none} .touch-help{opacity:.85; font-size:14px} }
+  </style>
+</head>
+<body>
+  <h1>🪱 Worm: 🍔 & 💊</h1>
+  <div class="hud">
+    <div class="stat">Score:&nbsp;<b id="score">0</b></div>
+    <div class="stat">Best:&nbsp;<b id="best">0</b></div>
+    <div class="stat">Speed:&nbsp;<b id="speed">1x</b></div>
+    <div class="buttons">
+      <button id="btnRestart">Restart (R)</button>
+      <button id="btnPause">Pause (Space)</button>
+    </div>
+    <div class="touch-help">Swipe to move • Tap to pause • Long-press to restart</div>
+  </div>
+  <div style="position:relative">
+    <!-- NOTE: no fixed width/height attributes -->
+    <canvas id="game" aria-label="Game area"></canvas>
+    <div id="overlay" class="over" style="display:none">
+      <h2 id="overTitle">Game Over</h2>
+      <div id="overDetail">Score: 0</div>
+      <div style="display:flex; gap:8px; margin-top:8px">
+        <button id="btnTryAgain">Try Again</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ----- Grid / world -----
+  const cols = 25, rows = 25; // logical board size (cells)
+  let grid = 24;              // cell size (pixels) — recalculated on resize
+
+  // ----- State -----
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const speedEl = document.getElementById('speed');
+  const btnRestart = document.getElementById('btnRestart');
+  const btnPause = document.getElementById('btnPause');
+  const btnTryAgain = document.getElementById('btnTryAgain');
+
+  const startLen = 5, minLen = 3;
+  const baseTick = 140, speedEvery = 5, factor = 0.88; // faster every 5 burgers
+  const shrinkAmount = 3;
+
+  let worm = [];
+  let dir = {x:1, y:0}, nextDir = {x:1, y:0};
+  let burger = {x:10, y:10};
+  let pill   = {x:14, y:10};
+  let score = 0, best = +localStorage.getItem('worm_best2') || 0;
+  let running = true, tickMs = baseTick, burgers = 0, timer = null;
+
+  bestEl.textContent = best;
+
+  // ----- Responsive canvas -----
+  function resizeCanvas() {
+    // pick the smaller side so the game stays square, with a tiny margin
+    const size = Math.floor(Math.min(window.innerWidth, window.innerHeight) - 24);
+    // lock to full-cell multiples so the grid fits perfectly
+    grid = Math.max(12, Math.floor(size / cols)); // minimum cell size of 12px
+    canvas.width  = grid * cols;
+    canvas.height = grid * rows;
+    draw(); // re-render at new scale
+  }
+  window.addEventListener('resize', resizeCanvas, { passive: true });
+
+  // ----- Helpers -----
+  const R = (n) => Math.floor(Math.random()*n);
+  const eq = (a,b) => a.x===b.x && a.y===b.y;
+  const inWorm = p => worm.some(s => eq(s,p));
+  const emptyCell = (avoid=[]) => { let p; do { p = {x:R(cols), y:R(rows)}; } while (inWorm(p) || avoid.some(e => eq(e,p))); return p; };
+  const spawnBurger = ()=> burger = emptyCell([pill]);
+  const spawnPill   = ()=> pill   = emptyCell([burger]);
+
+  function init(){
+    worm = []; const mid = {x:Math.floor(cols/2)-2, y:Math.floor(rows/2)};
+    for(let i=0;i<startLen;i++) worm.push({x:mid.x+i, y:mid.y});
+    dir = {x:1,y:0}; nextDir = {x:1,y:0};
+    score = 0; burgers = 0; tickMs = baseTick;
+    scoreEl.textContent = score; speedEl.textContent = "1x";
+    spawnBurger(); spawnPill();
+    overlay.style.display = 'none';
+    running = true; schedule(); draw();
+  }
+
+  function schedule(){ clearTimeout(timer); timer = setTimeout(tick, tickMs); }
+
+  function tick(){
+    if(!running) return;
+
+    if((nextDir.x !== -dir.x) || (nextDir.y !== -dir.y)) dir = nextDir;
+
+    const head = worm[worm.length-1];
+    let nx = head.x + dir.x, ny = head.y + dir.y;
+    if(nx<0) nx=cols-1; if(ny<0) ny=rows-1; if(nx>=cols) nx=0; if(ny>=rows) ny=0;
+    const newHead = {x:nx, y:ny};
+
+    if(inWorm(newHead)) return gameOver();
+
+    worm.push(newHead);
+
+    if (eq(newHead, burger)) {
+      score++; burgers++; scoreEl.textContent = score; spawnBurger();
+      if(burgers % speedEvery === 0){ tickMs = Math.max(40, tickMs*factor); speedEl.textContent = (baseTick/tickMs).toFixed(1)+'x'; }
+      // grow: don't pop tail
+    } else if (eq(newHead, pill)) {
+      for(let i=0;i<shrinkAmount;i++){ if(worm.length>minLen) worm.shift(); }
+      score = Math.max(0, score-1); scoreEl.textContent = score;
+      spawnPill();
+    } else {
+      worm.shift(); // normal move
+    }
+
+    draw(); schedule();
+  }
+
+  // ----- Drawing helpers (use dynamic grid everywhere) -----
+  const toPx = (x,y) => ({ px: x*grid, py: y*grid });
+
+  function filledRoundedCell(x,y,rRatio=0.25){
+    const {px,py} = toPx(x,y);
+    const g = grid, rr = Math.min(g * rRatio, g/2 - 1);
+    ctx.beginPath();
+    ctx.moveTo(px+rr, py);
+    ctx.lineTo(px+g-rr, py);
+    ctx.quadraticCurveTo(px+g, py, px+g, py+rr);
+    ctx.lineTo(px+g, py+g-rr);
+    ctx.quadraticCurveTo(px+g, py+g, px+g-rr, py+g);
+    ctx.lineTo(px+rr, py+g);
+    ctx.quadraticCurveTo(px, py+g, px, py+g-rr);
+    ctx.lineTo(px, py+rr);
+    ctx.quadraticCurveTo(px, py, px+rr, py);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawHead(h, d){
+    const {px,py} = toPx(h.x,h.y);
+    const half = grid/2;
+
+    // soft glow around head
+    const g = ctx.createRadialGradient(px+half, py+half, 2, px+half, py+half, grid);
+    g.addColorStop(0, "rgba(100,255,218,0.35)");
+    g.addColorStop(1, "rgba(100,255,218,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(px-grid, py-grid, grid*3, grid*3);
+
+    // eyes
+    ctx.fillStyle = "#0b0f14";
+    const ex = px + half + (d.x * (grid*0.25));
+    const ey = py + half + (d.y * (grid*0.25));
+    const eyeR = Math.max(1.5, grid*0.1);
+    ctx.beginPath();
+    ctx.arc(ex - grid*0.2, ey - grid*0.2, eyeR, 0, Math.PI*2);
+    ctx.arc(ex + grid*0.2, ey + grid*0.2, eyeR, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  function drawBurger(x,y){
+    const {px,py} = toPx(x,y);
+    const cx = px + grid/2, cy = py + grid/2 + grid*0.08;
+
+    // top bun
+    ctx.fillStyle = "#ffcc80";
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - grid*0.25, grid*0.42, grid*0.33, 0, Math.PI, 0);
+    ctx.fill();
+
+    // sesame seeds
+    ctx.fillStyle = "#fff5d6";
+    for(let i=0;i<5;i++){
+      const ang = i * 1.2;
+      ctx.beginPath();
+      ctx.ellipse(cx + Math.cos(ang)*grid*0.21, cy - grid*0.37 + Math.sin(ang)*grid*0.08,
+                  grid*0.06, grid*0.035, ang, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // lettuce
+    ctx.fillStyle = "#7ed957";
+    ctx.fillRect(cx - grid*0.42, cy - grid*0.08, grid*0.84, grid*0.125);
+
+    // patty
+    ctx.fillStyle = "#6d4c41";
+    ctx.fillRect(cx - grid*0.42, cy + grid*0.04, grid*0.84, grid*0.17);
+
+    // bottom bun
+    ctx.fillStyle = "#ffb74d";
+    ctx.fillRect(cx - grid*0.42, cy + grid*0.25, grid*0.84, grid*0.21);
+  }
+
+  function drawPill(x,y){
+    const {px,py} = toPx(x,y);
+    const cx = px + grid/2, cy = py + grid/2;
+    const w = grid*0.85, h = grid*0.33, r = h/2;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(Math.PI/4);
+
+    // left half (red)
+    roundedCapsule(-w/2, -h/2, w/2, h, "#ff7088");
+    // right half (blue)
+    roundedCapsule(0, -h/2, w/2, h, "#5aa9ff");
+
+    ctx.restore();
+
+    function roundedCapsule(x, y, w, h, color){
+      const rr = h/2;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x+rr, y);
+      ctx.lineTo(x+w-rr, y);
+      ctx.quadraticCurveTo(x+w, y, x+w, y+rr);
+      ctx.lineTo(x+w, y+h-rr);
+      ctx.quadraticCurveTo(x+w, y+h, x+w-rr, y+h);
+      ctx.lineTo(x+rr, y+h);
+      ctx.quadraticCurveTo(x, y+h, x, y+h-rr);
+      ctx.lineTo(x, y+rr);
+      ctx.quadraticCurveTo(x, y, x+rr, y);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // body with a slight gradient along length
+    for(let i=0;i<worm.length;i++){
+      const t = i / worm.length;
+      const hue = 160, light = 38 + t*22;
+      ctx.fillStyle = `hsl(${hue} 85% ${light}%)`;
+      filledRoundedCell(worm[i].x, worm[i].y, 0.25);
+    }
+
+    const head = worm[worm.length-1];
+    drawHead(head, dir);
+
+    drawBurger(burger.x, burger.y);
+    drawPill(pill.x, pill.y);
+  }
+
+  // ----- Input -----
+  window.addEventListener('keydown', e => {
+    if(e.key==='ArrowUp'   && dir.y!== 1) nextDir={x:0,y:-1};
+    if(e.key==='ArrowDown' && dir.y!==-1) nextDir={x:0,y: 1};
+    if(e.key==='ArrowLeft' && dir.x!== 1) nextDir={x:-1,y:0};
+    if(e.key==='ArrowRight'&& dir.x!==-1) nextDir={x:1,y:0};
+    if(e.code==='Space'){ togglePause(); }
+    if(e.key && e.key.toLowerCase && e.key.toLowerCase()==='r'){ restart(); }
+  });
+
+  btnPause.addEventListener('click', togglePause);
+  btnRestart.addEventListener('click', restart);
+  btnTryAgain.addEventListener('click', restart);
+
+  function togglePause(){ running=!running; btnPause.textContent = running?'Pause (Space)':'Resume (Space)'; if(running) schedule(); }
+  function restart(){ init(); }
+
+  // Touch: swipe to move, tap to pause, long-press to restart
+  let touchStart=null, hold=null;
+  canvas.addEventListener('pointerdown', e=>{ touchStart={x:e.clientX,y:e.clientY,t:performance.now()}; clearTimeout(hold); hold=setTimeout(()=>restart(),800); });
+  canvas.addEventListener('pointermove', e=>{
+    if(!touchStart) return;
+    const dx=e.clientX-touchStart.x, dy=e.clientY-touchStart.y;
+    if(Math.abs(dx)>20||Math.abs(dy)>20){
+      clearTimeout(hold);
+      if(Math.abs(dx)>Math.abs(dy)){
+        if(dx>0 && dir.x!==-1) nextDir={x:1,y:0};
+        if(dx<0 && dir.x!== 1) nextDir={x:-1,y:0};
+      }else{
+        if(dy>0 && dir.y!==-1) nextDir={x:0,y:1};
+        if(dy<0 && dir.y!== 1) nextDir={x:0,y:-1};
+      }
+      touchStart=null;
+    }
+  });
+  canvas.addEventListener('pointerup', e=>{
+    if(!touchStart) return;
+    clearTimeout(hold);
+    const dt=performance.now()-touchStart.t, d=Math.hypot(e.clientX-touchStart.x,e.clientY-touchStart.y);
+    if(d<10 && dt<250) togglePause();
+    touchStart=null;
+  });
+  canvas.addEventListener('pointercancel', ()=>{ touchStart=null; clearTimeout(hold); });
+
+  function gameOver(){
+    running=false; clearTimeout(timer);
+    overlay.style.display='flex';
+    document.getElementById('overTitle').textContent='Game Over';
+    document.getElementById('overDetail').textContent=`Score: ${score}`;
+    if(score>best){ best=score; localStorage.setItem('worm_best2',best); bestEl.textContent=best; }
+  }
+
+  // ----- Kickoff -----
+  resizeCanvas(); // sets canvas size + grid
+  init();
+
+  // Optional SW registration
+  if('serviceWorker' in navigator){
+    window.addEventListener('load', ()=> navigator.serviceWorker.register('./service-worker.js').catch(()=>{}));
+  }
+})();
+</script>
+</body>
+</html>
